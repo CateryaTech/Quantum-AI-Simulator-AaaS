@@ -1,0 +1,24 @@
+# ================================================================
+# requirements_streamlit.txt
+# Khusus untuk Streamlit Cloud deployment (Python 3.12/3.13)
+# Entry point: streamlit_demo.py
+# ================================================================
+
+# Core Streamlit
+streamlit>=1.32.0
+
+# Data & Math (pure Python / pre-built wheels)
+numpy>=1.26.0
+plotly>=5.18.0
+
+# PDF export (pure Python, no C compilation needed)
+reportlab>=4.1.0
+
+# HTTP client (untuk LLM API calls)
+httpx>=0.26.0
+
+# Web3 / Blockchain (mock-friendly, has pre-built wheels)
+# web3>=6.13.0  # dinonaktifkan - berat, gunakan mock
+
+# Utilities
+python-dotenv>=1.0.0

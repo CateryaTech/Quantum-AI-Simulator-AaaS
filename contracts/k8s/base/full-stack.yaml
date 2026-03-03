@@ -1,0 +1,747 @@
+###############################################################################
+# k8s/base/full-stack.yaml — Complete Kubernetes Production Stack
+#
+# Includes:
+#   - Namespace with resource quotas
+#   - Secrets (via External Secrets / manual populate)
+#   - Redis cluster (StatefulSet, 6 nodes: 3 masters + 3 replicas)
+#   - API deployment + HPA + PDB
+#   - Frontend deployment + HPA
+#   - Celery worker deployment + KEDA ScaledObject
+#   - Celery Beat scheduler
+#   - Flower monitoring
+#   - NGINX Ingress with cert-manager TLS
+#   - Network Policies
+#   - RBAC
+#
+# Author : Ary HH <cateryatech@proton.me>
+###############################################################################
+
+# ─── Namespace ────────────────────────────────────────────────────────────────
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: quantum-ethical
+  labels:
+    app.kubernetes.io/name: quantum-ethical
+    environment: production
+---
+# ─── Resource Quota ───────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: qe-quota
+  namespace: quantum-ethical
+spec:
+  hard:
+    pods:                   "200"
+    requests.cpu:           "40"
+    requests.memory:        "80Gi"
+    limits.cpu:             "100"
+    limits.memory:          "200Gi"
+    persistentvolumeclaims: "20"
+---
+# ─── Service Account ──────────────────────────────────────────────────────────
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: qe-api-sa
+  namespace: quantum-ethical
+  annotations:
+    eks.amazonaws.com/role-arn: "arn:aws:iam::ACCOUNT_ID:role/qe-ai-api-irsa"
+---
+# ─── Redis Cluster (StatefulSet) ──────────────────────────────────────────────
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-cluster-config
+  namespace: quantum-ethical
+data:
+  redis.conf: |
+    cluster-enabled yes
+    cluster-config-file /data/nodes.conf
+    cluster-node-timeout 5000
+    cluster-require-full-coverage no
+    cluster-migration-barrier 1
+    appendonly yes
+    appendfsync everysec
+    no-appendfsync-on-rewrite yes
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    maxmemory-policy allkeys-lru
+    activerehashing yes
+    hz 10
+    loglevel notice
+    # Celery-specific optimisations
+    list-max-ziplist-size -2
+    list-compress-depth 0
+    hash-max-listpack-entries 128
+    hash-max-listpack-value 64
+    # Security
+    protected-mode no
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-cluster
+  namespace: quantum-ethical
+  labels:
+    app: redis-cluster
+spec:
+  serviceName: redis-cluster
+  replicas: 6         # 3 masters + 3 replicas
+  selector:
+    matchLabels:
+      app: redis-cluster
+  template:
+    metadata:
+      labels:
+        app: redis-cluster
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9121"
+    spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: redis-cluster
+              topologyKey: kubernetes.io/hostname
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: redis
+          image: redis:7.2-alpine
+          command: ["redis-server", "/conf/redis.conf"]
+          ports:
+            - name: client
+              containerPort: 6379
+            - name: cluster
+              containerPort: 16379
+          resources:
+            requests:
+              cpu:    "200m"
+              memory: "256Mi"
+            limits:
+              cpu:    "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "-p", "6379", "ping"]
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "-p", "6379", "ping"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: conf
+              mountPath: /conf
+              readOnly: false
+            - name: data
+              mountPath: /data
+        - name: redis-exporter
+          image: oliver006/redis_exporter:latest
+          ports:
+            - containerPort: 9121
+          resources:
+            requests: { cpu: "50m", memory: "32Mi" }
+            limits:   { cpu: "100m", memory: "64Mi" }
+      volumes:
+        - name: conf
+          configMap:
+            name: redis-cluster-config
+            items:
+              - key: redis.conf
+                path: redis.conf
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-cluster
+  namespace: quantum-ethical
+  labels:
+    app: redis-cluster
+spec:
+  selector:
+    app: redis-cluster
+  clusterIP: None
+  ports:
+    - name: client
+      port: 6379
+    - name: gossip
+      port: 16379
+---
+# ─── API Deployment ───────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qe-api
+  namespace: quantum-ethical
+  labels:
+    app: qe-api
+    version: "2.0.0"
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: qe-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 2
+      maxUnavailable: 0     # Zero-downtime
+  template:
+    metadata:
+      labels:
+        app: qe-api
+        version: "2.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port:   "8000"
+        prometheus.io/path:   "/metrics"
+        kubectl.kubernetes.io/last-applied-configuration: "managed"
+    spec:
+      serviceAccountName: qe-api-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser:    1000
+        runAsGroup:   1000
+        fsGroup:      1000
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: qe-api
+                topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew:           1
+          topologyKey:       topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: qe-api
+      containers:
+        - name: api
+          image: ghcr.io/cateryatech/quantum-ethical-ai:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - secretRef:
+                name: qe-secrets
+          env:
+            - name: ENVIRONMENT
+              value: "production"
+            - name: CELERY_BROKER_URL
+              valueFrom:
+                secretKeyRef:
+                  name: qe-secrets
+                  key: celery-broker-url
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu:    "500m"
+            limits:
+              memory: "2Gi"
+              cpu:    "2000m"
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8000
+              httpHeaders:
+                - name: X-Health-Check
+                  value: k8s-liveness
+            initialDelaySeconds: 30
+            periodSeconds:       10
+            failureThreshold:    3
+            timeoutSeconds:      5
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health/ready
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds:       5
+            failureThreshold:    3
+          startupProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8000
+            failureThreshold: 12
+            periodSeconds:    10
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem:   true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qe-api-svc
+  namespace: quantum-ethical
+spec:
+  selector:
+    app: qe-api
+  ports:
+    - port: 80
+      targetPort: 8000
+      name: http
+  type: ClusterIP
+---
+# ─── HPA — API ────────────────────────────────────────────────────────────────
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: qe-api-hpa
+  namespace: quantum-ethical
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: qe-api
+  minReplicas: 2
+  maxReplicas: 50
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 75
+    - type: Object
+      object:
+        metric:
+          name: requests-per-second
+        describedObject:
+          apiVersion: networking.k8s.io/v1
+          kind:       Ingress
+          name:       qe-ingress
+        target:
+          type:         Value
+          value:        "300"
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 5
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+---
+# ─── PodDisruptionBudget ──────────────────────────────────────────────────────
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: qe-api-pdb
+  namespace: quantum-ethical
+spec:
+  minAvailable: "50%"
+  selector:
+    matchLabels:
+      app: qe-api
+---
+# ─── Celery Worker ────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qe-worker
+  namespace: quantum-ethical
+  labels:
+    app: qe-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: qe-worker
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 3
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app: qe-worker
+    spec:
+      tolerations:
+        - key: "workload"
+          operator: "Equal"
+          value: "celery"
+          effect: "NoSchedule"
+      nodeSelector:
+        role: worker
+      terminationGracePeriodSeconds: 120    # Allow tasks to finish
+      containers:
+        - name: worker
+          image: ghcr.io/cateryatech/quantum-ethical-ai-worker:latest
+          command:
+            - celery
+            - -A
+            - backend.tasks.celery_app
+            - worker
+            - --loglevel=info
+            - --concurrency=4
+            - -Q
+            - default,simulations,audits,certificates
+            - --max-tasks-per-child=100   # Prevent memory leaks
+          envFrom:
+            - secretRef:
+                name: qe-secrets
+          env:
+            - name: ENVIRONMENT
+              value: "production"
+            - name: C_FORCE_ROOT
+              value: "false"
+          resources:
+            requests:
+              memory: "768Mi"
+              cpu:    "500m"
+            limits:
+              memory: "3Gi"
+              cpu:    "3000m"
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - "celery -A backend.tasks.celery_app inspect ping -d celery@$HOSTNAME"
+            initialDelaySeconds: 60
+            periodSeconds:       60
+            timeoutSeconds:      30
+            failureThreshold:    3
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+---
+# KEDA ScaledObject — auto-scale workers based on Redis queue depth
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: qe-worker-scaler
+  namespace: quantum-ethical
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind:       Deployment
+    name:       qe-worker
+  minReplicaCount:  1
+  maxReplicaCount:  50
+  cooldownPeriod:   120
+  pollingInterval:  15
+  triggers:
+    - type: redis
+      metadata:
+        address:      redis-cluster:6379
+        listName:     celery
+        listLength:   "10"     # 1 worker per 10 queued tasks
+        enableTLS:    "false"
+    - type: redis
+      metadata:
+        address:  redis-cluster:6379
+        listName: simulations
+        listLength: "5"        # More aggressive for sim queue
+---
+# ─── Celery Beat ──────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qe-beat
+  namespace: quantum-ethical
+spec:
+  replicas: 1    # Always exactly 1 beat scheduler
+  selector:
+    matchLabels:
+      app: qe-beat
+  template:
+    metadata:
+      labels:
+        app: qe-beat
+    spec:
+      containers:
+        - name: beat
+          image: ghcr.io/cateryatech/quantum-ethical-ai-worker:latest
+          command:
+            - celery
+            - -A
+            - backend.tasks.celery_app
+            - beat
+            - --loglevel=info
+            - --scheduler=django_celery_beat.schedulers:DatabaseScheduler
+          envFrom:
+            - secretRef:
+                name: qe-secrets
+          resources:
+            requests: { memory: "128Mi", cpu: "100m" }
+            limits:   { memory: "512Mi", cpu: "500m" }
+---
+# ─── Frontend ─────────────────────────────────────────────────────────────────
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qe-frontend
+  namespace: quantum-ethical
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: qe-frontend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: qe-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: ghcr.io/cateryatech/quantum-ethical-ai-frontend:latest
+          ports:
+            - containerPort: 80
+          resources:
+            requests: { memory: "64Mi",  cpu: "50m" }
+            limits:   { memory: "256Mi", cpu: "500m" }
+          readinessProbe:
+            httpGet: { path: /health, port: 80 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qe-frontend-svc
+  namespace: quantum-ethical
+spec:
+  selector:
+    app: qe-frontend
+  ports:
+    - port: 80
+      targetPort: 80
+---
+# ─── Ingress (cert-manager + Let's Encrypt) ───────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: qe-ingress
+  namespace: quantum-ethical
+  annotations:
+    cert-manager.io/cluster-issuer:                "letsencrypt-prod"
+    nginx.ingress.kubernetes.io/ssl-redirect:       "true"
+    nginx.ingress.kubernetes.io/use-regex:          "true"
+    nginx.ingress.kubernetes.io/proxy-body-size:    "10m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "120"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "120"
+    nginx.ingress.kubernetes.io/rate-limit:         "100"
+    nginx.ingress.kubernetes.io/rate-limit-burst-multiplier: "5"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      add_header X-Frame-Options "SAMEORIGIN" always;
+      add_header X-Content-Type-Options "nosniff" always;
+      add_header X-XSS-Protection "1; mode=block" always;
+      add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+      add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+      add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - quantum-ai-saas.com
+        - api.quantum-ai-saas.com
+        - app.quantum-ai-saas.com
+      secretName: qe-tls
+  rules:
+    - host: api.quantum-ai-saas.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: qe-api-svc
+                port:
+                  number: 80
+    - host: app.quantum-ai-saas.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: qe-frontend-svc
+                port:
+                  number: 80
+    - host: quantum-ai-saas.com
+      http:
+        paths:
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: qe-api-svc
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: qe-frontend-svc
+                port:
+                  number: 80
+---
+# ─── cert-manager ClusterIssuer ───────────────────────────────────────────────
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-v02.api.letsencrypt.org/directory
+    email:  cateryatech@proton.me
+    privateKeySecretRef:
+      name: letsencrypt-prod-key
+    solvers:
+      - http01:
+          ingress:
+            class: nginx
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-staging
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    email:  cateryatech@proton.me
+    privateKeySecretRef:
+      name: letsencrypt-staging-key
+    solvers:
+      - http01:
+          ingress:
+            class: nginx
+---
+# ─── Network Policies ─────────────────────────────────────────────────────────
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-api-to-redis
+  namespace: quantum-ethical
+spec:
+  podSelector:
+    matchLabels:
+      app: redis-cluster
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: qe-api
+        - podSelector:
+            matchLabels:
+              app: qe-worker
+        - podSelector:
+            matchLabels:
+              app: qe-beat
+      ports:
+        - port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: deny-all-default
+  namespace: quantum-ethical
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: quantum-ethical
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: quantum-ethical
+    - ports:
+        - port: 443     # External HTTPS (Stripe, Auth0, Groq)
+        - port: 53      # DNS
+          protocol: UDP
+---
+# ─── RBAC ─────────────────────────────────────────────────────────────────────
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: qe-api-role
+  namespace: quantum-ethical
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs:     ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs:     ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: qe-api-rolebinding
+  namespace: quantum-ethical
+subjects:
+  - kind: ServiceAccount
+    name: qe-api-sa
+roleRef:
+  kind:     Role
+  name:     qe-api-role
+  apiGroup: rbac.authorization.k8s.io

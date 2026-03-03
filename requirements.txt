@@ -1,0 +1,19 @@
+# ================================================================
+# requirements.txt — Streamlit Cloud Compatible
+# Python 3.13 ready | TIDAK ada qutip/torch (Cython builds fail)
+# All quantum logic pakai pure-Python mock di streamlit_demo.py
+# Author: Ary HH, CATERYA Tech | cateryatech@proton.me
+# ================================================================
+
+# Streamlit (sudah ter-install di Streamlit Cloud, tapi tetap pin)
+streamlit>=1.32.0
+
+# Data & visualisasi — semua pure-Python / pre-built wheels
+numpy>=1.26.0
+plotly>=5.18.0
+
+# PDF generation — pure Python, TIDAK perlu Cython/C compiler
+reportlab>=4.1.0
+
+# Utilities
+python-dotenv>=1.0.0
